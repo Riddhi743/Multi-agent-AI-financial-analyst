@@ -1,6 +1,6 @@
 # Multi-Agent AI Financial Analyst
 
-![tests](https://github.com/YOUR_USER/YOUR_REPO/actions/workflows/tests.yml/badge.svg)
+[![tests](https://github.com/Riddhi743/Multi-agent-AI-financial-analyst/actions/workflows/tests.yml/badge.svg)](https://github.com/Riddhi743/Multi-agent-AI-financial-analyst/actions)
 
 Ask plain-English questions about synthetic revenue, expenses and cash flow. A deterministic router handles known questions; a Groq LLM handles the long tail, and **all generated SQL is treated as untrusted** (validated, read-only, bounded retries).
 
