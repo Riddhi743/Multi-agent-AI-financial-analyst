@@ -15,9 +15,6 @@ def test_routes_to_correct_agent(q, intent):
 def test_breakdown_routes():
     assert route("revenue by segment").intent == "revenue_by_segment"
     assert route("payroll cost breakdown").intent == "expenses_by_category"
-    assert route("total marketing spend").intent == "expenses"   # plain total, not a breakdown
-
-
 def test_mixed_breakdown_is_not_guessed():
     with pytest.raises(RoutingError):
         route("revenue and expenses by category")
@@ -46,5 +43,15 @@ def test_routing_failure_ambiguous():
     "Average monthly marketing spend",
 ])
 def test_period_questions_are_not_answered_by_router(q):
+    with pytest.raises(RoutingError):
+        route(q)
+
+@pytest.mark.parametrize("q", ["total marketing spend", "total payroll cost", "services revenue only"])
+def test_single_category_questions_are_not_answered_with_totals(q):
+    with pytest.raises(RoutingError):
+        route(q)
+
+@pytest.mark.parametrize("q", ["total marketing spend", "total payroll cost", "services revenue only"])
+def test_single_category_questions_are_not_answered_with_totals(q):
     with pytest.raises(RoutingError):
         route(q)

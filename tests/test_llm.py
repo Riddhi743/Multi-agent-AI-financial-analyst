@@ -5,7 +5,7 @@ from analyst.audit import AuditLog
 from analyst.orchestrator import FinancialAnalyst
 from analyst.router import RoutingError
 from analyst.safety import TransientError, UnsafeSQLError
-from analyst.llm import EXAMPLES, GroqSQLGenerator, numbers_grounded
+from analyst.llm import EXAMPLES, GroqSQLGenerator, numbers_grounded, parse_classification
 
 class FakeGroq(GroqSQLGenerator):
     """Real generator logic, fake network. Responses are served in order; the last one repeats."""
@@ -25,9 +25,9 @@ class FakeGroq(GroqSQLGenerator):
         return {"choices": [{"message": {"content": r}}]}
 
 
-def make(db_path, gen, narrate=False):
+def make(db_path, gen, narrate=False, classify=False):
     return FinancialAnalyst(db_path, sql_generator=gen, audit=AuditLog(path=None),
-                            use_llm=False, narrate=narrate)
+                            use_llm=False, narrate=narrate, classify=classify)
 
 def test_llm_sql_runs_when_router_declines(db_path):
     gen = FakeGroq(["SELECT segment, SUM(amount) FROM revenue GROUP BY segment ORDER BY segment"])
@@ -145,3 +145,79 @@ def test_numbers_grounded_helper():
     assert numbers_grounded("Revenue was $106,500.", "total revenue", [(106500,)])
     assert numbers_grounded("The average is 3,250.", "average spend", [(3250.0,)])
     assert not numbers_grounded("Revenue was 200,000.", "total revenue", [(106500,)])
+
+BAD_CLASSIFIER_OUTPUTS = [
+    "not json at all",
+    '{"intent":"DROP TABLE revenue","month":null,"chart":false}',
+    '{"intent":"revenue","month":"2026-01\' OR 1=1 --","chart":false}',
+    '{"intent":"sql","month":null,"chart":false}',
+    '{"month":null}',
+]
+
+
+def test_classifier_picks_template_and_numbers_stay_deterministic(db_path):
+    gen = FakeGroq(['{"intent":"profit","month":"2026-03","chart":false}'])
+    ans = make(db_path, gen, classify=True).ask("what's our bottom line in March")
+    assert ans.source == "llm-router" and ans.total == 4500 and gen.calls == 1
+
+
+def test_classifier_breakdown(db_path):
+    gen = FakeGroq(['{"intent":"revenue_by_segment","month":null,"chart":false}'])
+    ans = make(db_path, gen, classify=True).ask("how is our revenue divided up")
+    assert dict(ans.rows) == {"subscriptions": 75000, "services": 31500}
+
+
+def test_classifier_custom_sql_goes_to_sql_agent(db_path):
+    gen = FakeGroq(['{"intent":"custom_sql","month":null,"chart":false}', "SELECT COUNT(*) FROM revenue"])
+    ans = make(db_path, gen, classify=True).ask("how many records are there")
+    assert ans.source == "llm" and ans.rows == [(12,)] and gen.calls == 2
+
+
+def test_classifier_out_of_scope_is_routing_failure(db_path):
+    gen = FakeGroq(['{"intent":"out_of_scope","month":null,"chart":false}'])
+    analyst = make(db_path, gen, classify=True)
+    with pytest.raises(RoutingError):
+        analyst.ask("what's the weather in Delhi")
+    assert analyst.audit.entries[-1]["status"] == "routing_failed"
+    assert analyst.audit.entries[-1]["source"] == "llm-router"
+
+
+@pytest.mark.parametrize("bad", BAD_CLASSIFIER_OUTPUTS)
+def test_invalid_classifier_output_is_rejected(bad):
+    with pytest.raises(ValueError):
+        parse_classification(bad)
+
+
+@pytest.mark.parametrize("bad", BAD_CLASSIFIER_OUTPUTS)
+def test_invalid_classifier_output_falls_back_to_keyword_router(db_path, bad):
+    ans = make(db_path, FakeGroq([bad]), classify=True).ask("total revenue")
+    assert ans.total == 106500 and ans.source == "router"
+
+
+def test_classifier_outage_falls_back_after_three_attempts(db_path):
+    gen = FakeGroq([TransientError("503")])
+    ans = make(db_path, gen, classify=True).ask("total revenue")
+    assert ans.total == 106500 and ans.source == "router" and gen.calls == 3
+
+
+def test_guard_downgrades_misclassified_period_question(db_path):
+    gen = FakeGroq(['{"intent":"revenue","month":null,"chart":false}',
+                    "SELECT SUM(amount) FROM revenue WHERE month BETWEEN '2026-04' AND '2026-06'"])
+    ans = make(db_path, gen, classify=True).ask("Total revenue in Q2")
+    assert ans.source == "llm" and ans.rows == [(60000,)]
+
+
+def test_raw_sql_prefix_skips_classifier(db_path):
+    gen = FakeGroq(["unused"])
+    ans = make(db_path, gen, classify=True).ask("sql: SELECT COUNT(*) FROM revenue")
+    assert ans.rows == [(12,)] and gen.calls == 0
+
+def test_guard_downgrades_write_request_even_if_classifier_is_fooled(db_path):
+    gen = FakeGroq(['{"intent":"revenue","month":null,"chart":false}', "DROP TABLE revenue"])
+    analyst = make(db_path, gen, classify=True)
+    with pytest.raises(UnsafeSQLError):
+        analyst.ask("delete all revenue records")
+    entry = analyst.audit.entries[-1]
+    assert entry["status"] == "blocked" and entry["source"] == "llm"
+    assert analyst.analysis_agent.execute("SELECT SUM(amount) FROM revenue")[2] == [(106500,)]   # data intact
+    

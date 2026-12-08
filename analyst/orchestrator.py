@@ -5,7 +5,7 @@ from typing import Optional
 from .agents import AnalysisAgent, VizAgent
 from .audit import AuditLog
 from .llm import GroqSQLGenerator, numbers_grounded
-from .router import Route, RoutingError, route
+from .router import Route, RoutingError, needs_custom_query, route
 from .safety import UnsafeSQLError, is_transient
 
 LABELS = {"revenue": "Total revenue", "expenses": "Total expenses",
@@ -30,7 +30,7 @@ class Answer:
 
 class FinancialAnalyst:
     def __init__(self, db_path="data/finance.db", sql_generator=None, audit=None,
-                 use_llm=True, narrate=False):
+                 use_llm=True, narrate=False, classify=False):
         self.analysis_agent = AnalysisAgent(db_path)
         self.viz_agent = VizAgent()
         self.audit = audit if audit is not None else AuditLog()
@@ -39,38 +39,63 @@ class FinancialAnalyst:
             sql_generator = gen if gen.available else None
         self.sql_generator = sql_generator
         self.narrate = narrate
+        self.classify = classify      # off by default, so tests stay offline and deterministic
         self._last_sql = None
+        self._source = "router"
 
     def ask(self, question: str, out_dir="outputs") -> Answer:
-        source, repairs = "router", 0
-        self._last_sql = None
+        self._source, self._last_sql, repairs = "router", None, 0
         try:
-            try:
-                r = route(question)
+            r = self._plan(question)              # a Route, or None = LLM must write custom SQL
+            if r is None:
+                self._source = "llm"
+                r, a, repairs = self._run_llm(question)
+            else:
                 self._last_sql = r.sql
-                a = self.analysis_agent.analyse(r)       # validator + read-only DB + retries
-            except RoutingError:
-                if self.sql_generator is None:
-                    raise
-                source = "llm"
-                r, a, repairs = self._run_llm(question)  # may raise RoutingError (OUT_OF_SCOPE)
-            ans = self._build_answer(r, a, source, out_dir)
+                a = self.analysis_agent.analyse(r)   # validator + read-only DB + retries
+            ans = self._build_answer(r, a, self._source, out_dir)
         except RoutingError as e:
-            self.audit.record(question, "routing_failed", source, self._last_sql, str(e))
+            self.audit.record(question, "routing_failed", self._source, self._last_sql, str(e))
             raise
         except UnsafeSQLError as e:
-            self.audit.record(question, "blocked", source, self._last_sql, str(e))
+            self.audit.record(question, "blocked", self._source, self._last_sql, str(e))
             raise
         except Exception as e:
-            self.audit.record(question, "error", source, self._last_sql, f"{type(e).__name__}: {e}")
+            self.audit.record(question, "error", self._source, self._last_sql, f"{type(e).__name__}: {e}")
             raise
 
         ans.repairs = repairs
-        if self.narrate and source == "llm":
+        if self.narrate and self._source == "llm":
             ans.narrative = self._narrate(question, a)
-        self.audit.record(question, "allowed", source, ans.sql, f"repaired {repairs}x" if repairs else "")
+        self.audit.record(question, "allowed", self._source, ans.sql,
+                          f"repaired {repairs}x" if repairs else "")
         return ans
 
+    def _plan(self, question):
+        """LLM classifier proposes, deterministic guard disposes, keyword router is the fallback."""
+        if (self.classify and self.sql_generator is not None
+                and hasattr(self.sql_generator, "classify")
+                and not question.strip().lower().startswith("sql:")):
+            planned = None
+            try:
+                planned = self.sql_generator.classify(question)
+            except RoutingError:                  # classifier said out_of_scope
+                self._source = "llm-router"
+                raise
+            except Exception:
+                pass                              # API down / junk JSON -> keyword fallback below
+            if planned is not None:
+                if planned.intent == "custom_sql" or needs_custom_query(question, planned.intent):
+                    return None
+                self._source = "llm-router"
+                return planned
+        try:
+            return route(question)
+        except RoutingError:
+            if self.sql_generator is None:
+                raise
+            return None
+        
     def _run_llm(self, question):
         """LLM writes SQL -> validate -> run read-only. Safe-but-broken SQL goes back for repair."""
         sql = self.sql_generator(question)

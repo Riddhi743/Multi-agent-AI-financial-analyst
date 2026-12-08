@@ -21,7 +21,7 @@ if not Path(DB_PATH).exists():
 
 @st.cache_resource
 def get_analyst():
-    return FinancialAnalyst(DB_PATH)
+    return FinancialAnalyst(DB_PATH, narrate=True, classify=True)
 
 analyst = get_analyst()
 

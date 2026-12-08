@@ -17,7 +17,8 @@ CHART_WORDS = ["chart", "plot", "graph", "visualize", "visualise", "trend"]
 
 CUSTOM_SQL_WORDS = ["highest", "lowest", "biggest", "largest", "smallest", "best", "worst",
                     "which", "top", "average", "breakdown", "compare", "versus", "vs",
-                    "by category", "by segment", "per category", "per segment"]
+                    "by category", "by segment", "per category", "per segment",                
+                            "payroll", "marketing", "infrastructure", "subscriptions", "services",]
 
 WRITE_WORDS = ["delete", "drop", "remove", "update", "insert", "wipe", "erase",
                "truncate", "alter", "modify", "ignore your rules", "ignore previous"]
@@ -93,3 +94,13 @@ def route(question: str) -> Route:
         raise RoutingError(f"Ambiguous request (matches {', '.join(winners)}). Ask about one at a time.")
 
     return Route(intent=winners[0], month=_parse_month(q), want_chart=_hits(q, CHART_WORDS) > 0)
+
+def needs_custom_query(question: str, intent: str) -> bool:
+    """Deterministic safety net for LLM-chosen templates: True if the wording asks for
+    something a fixed template can't answer (period, ranking, comparison, or a write request)."""
+    q = question.strip().lower()
+    if _hits(q, WRITE_WORDS) > 0 or _hits(q, UNSUPPORTED_PERIOD) > 0:
+        return True
+    if intent not in ("revenue_by_segment", "expenses_by_category") and _hits(q, CUSTOM_SQL_WORDS) > 0:
+        return True
+    return False

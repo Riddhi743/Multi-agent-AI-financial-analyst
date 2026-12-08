@@ -33,7 +33,7 @@ def show(analyst, question):
 
 
 if __name__ == "__main__":
-    analyst = FinancialAnalyst(narrate=True)
+    analyst = FinancialAnalyst(narrate=True, classify=True)
     if len(sys.argv) > 1:
         show(analyst, " ".join(sys.argv[1:]))
     else:
