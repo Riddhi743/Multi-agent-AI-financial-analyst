@@ -26,6 +26,7 @@ class Answer:
     source: str = "router"   # "router" or "llm"
     repairs: int = 0
     narrative: Optional[str] = None
+    columns: Optional[list] = None
 
 
 class FinancialAnalyst:
@@ -65,6 +66,7 @@ class FinancialAnalyst:
             raise
 
         ans.repairs = repairs
+        ans.columns = a.columns
         if self.narrate and self._source == "llm":
             ans.narrative = self._narrate(question, a)
         self.audit.record(question, "allowed", self._source, ans.sql,
